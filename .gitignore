@@ -1,0 +1,21 @@
+# Build outputs & compiled binaries
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.so
+*.log
+
+# PyTorch hipify generated intermediates
+megamoe/dcu_megamoe_opt/csrc/kernels/*.hip
+megamoe/dcu_megamoe_opt/csrc/kernels/w4a8_nwave_contiguous_hip.h
+megamoe/dcu_megamoe_opt/csrc/apis/mega_dcu_hip.hpp
+megamoe/dcu_megamoe_opt/csrc/python_api_hip_hip.cpp
+
+# Historical backups & core dumps (retained on disk, untracked by git)
+core.*
+*.bak
+*.bak*
+*.orig
+*.old
