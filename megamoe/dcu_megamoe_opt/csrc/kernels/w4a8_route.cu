@@ -297,7 +297,7 @@ __global__ void combine_kernel(uint8_t* sym, RouteLayout p, const int* group_map
 }
 
 template<bool RankPartials = false>
-__global__ void combine_topk6_kernel(uint8_t* sym, RouteLayout p, const int* group_map,
+__global__ __launch_bounds__(320) void combine_topk6_kernel(uint8_t* sym, RouteLayout p, const int* group_map,
                                      hip_bfloat16* y, float routed_scaling_factor,
                                      const uint4* __restrict__ shared_out) {
     asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
@@ -360,7 +360,7 @@ __global__ void combine_topk6_kernel(uint8_t* sym, RouteLayout p, const int* gro
     reinterpret_cast<uint4*>(y)[int64_t(token) * vectors_per_row + column] = output.vector;
 }
 
-__global__ void scatter_rank_partials_kernel(uint8_t* sym, RouteLayout p,
+__global__ __launch_bounds__(320) void scatter_rank_partials_kernel(uint8_t* sym, RouteLayout p,
                                              const int* inverse, const float* route_weights,
                                              const uint4* down) {
     // Spread peer writes across destinations instead of source-major bursts.
@@ -4050,6 +4050,265 @@ torch::Tensor engram_gate_bf16_d5120_hc4(
     return out;
 }
 
+
+// ---- Wave D3: Graph-capturable Masked W4A8 HIP-IPC route / gather / flattened SwiGLU ----
+// Single-pass route counting & inverse table into [local_E, M_cap] masked layout.
+__global__ void routes_masked_kernel(
+    uint8_t* sym,
+    RouteLayout p,
+    int m_cap,
+    int* __restrict__ masked_m,
+    int* __restrict__ inverse,
+    float* __restrict__ route_weights) {
+    const int task = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tasks_per_rank = p.active_cap * p.topk;
+    if (task >= p.ranks * tasks_per_rank) return;
+    const int source = task / tasks_per_rank;
+    const int slot = task % tasks_per_rank;
+    auto* peer = dcu_peer_sym_buffer_ptrs(sym)[source];
+    if (slot / p.topk >= *dcu_runtime_num_tokens_ptr(peer, p.ranks)) {
+        inverse[task] = -1;
+        return;
+    }
+    const int64_t expert = reinterpret_cast<const int64_t*>(peer + p.ids_offset())[slot];
+    const int local_experts = p.experts / p.ranks;
+    if (expert < p.rank * local_experts || expert >= (p.rank + 1) * local_experts) {
+        inverse[task] = -1;
+        return;
+    }
+    const int local = int(expert) - p.rank * local_experts;
+    const int pos = atomicAdd(masked_m + local, 1);
+    if (pos < m_cap) {
+        inverse[task] = local * m_cap + pos;
+        route_weights[task] = reinterpret_cast<const float*>(peer + p.weights_offset())[slot];
+    } else {
+        // Clamp safety: never out-of-bounds write into [local_E, m_cap]
+        inverse[task] = -1;
+    }
+}
+
+// Build prefix-sum worklist of valid rows across local_E experts (<=64) in 1 wave.
+// Also clamps masked_m[e] <= m_cap and emits total_valid = work_offsets[local_E].
+__global__ void build_masked_worklist_kernel(
+    int* __restrict__ masked_m,
+    int* __restrict__ work_offsets,
+    int local_experts,
+    int m_cap) {
+    const int lane = threadIdx.x & 63;
+    if (local_experts <= 64) {
+        int c = (lane < local_experts) ? masked_m[lane] : 0;
+        if (lane < local_experts && c > m_cap) {
+            c = m_cap;
+            masked_m[lane] = m_cap;
+        }
+        int inc = c;
+        #pragma unroll
+        for (int off = 1; off < 64; off <<= 1) {
+            const int prev = __shfl_up(inc, off, 64);
+            if (lane >= off) inc += prev;
+        }
+        if (lane < local_experts) work_offsets[lane] = inc - c;
+        if (lane == local_experts - 1) work_offsets[local_experts] = inc;
+        return;
+    }
+    if (threadIdx.x == 0) {
+        int sum = 0;
+        for (int e = 0; e < local_experts; ++e) {
+            int c = masked_m[e];
+            if (c > m_cap) {
+                c = m_cap;
+                masked_m[e] = m_cap;
+            }
+            work_offsets[e] = sum;
+            sum += c;
+        }
+        work_offsets[local_experts] = sum;
+    }
+}
+
+// Flattened 1-wave-per-valid-row SwiGLU + clamp + INT8 quant over 3D masked [local_E, m_cap, 4608].
+// Maps global valid row idx -> (expert e, local slot s) via work_offsets binary search in LDS,
+// then processes the exact same math as silu_mul_clamp_quant_d2304_kernel.
+__global__ __launch_bounds__(256) void silu_mul_clamp_quant_masked_d2304_kernel(
+    const c10::BFloat16* __restrict__ gate_up,
+    float limit,
+    const int32_t* __restrict__ work_offsets,
+    int local_experts,
+    int m_cap,
+    int8_t* __restrict__ act_out,
+    float* __restrict__ scales_out) {
+    __shared__ int s_off[65];
+    if (threadIdx.x <= local_experts) {
+        s_off[threadIdx.x] = work_offsets[threadIdx.x];
+    }
+    __syncthreads();
+    const int total_valid = s_off[local_experts];
+    if (total_valid <= 0) return;
+
+    const float limit_bf16 = bf16_bits_to_float(float_to_bf16_bits(limit));
+    const int wave_id = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int total_waves = gridDim.x * 4;
+
+    for (int widx = blockIdx.x * 4 + wave_id; widx < total_valid; widx += total_waves) {
+        // Binary search expert e such that s_off[e] <= widx < s_off[e + 1]
+        int lo = 0, hi = local_experts;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (s_off[mid] <= widx) lo = mid;
+            else hi = mid;
+        }
+        const int e = lo;
+        const int slot = widx - s_off[e];
+        const int row = e * m_cap + slot;
+
+        const uint16_t* gate_row = reinterpret_cast<const uint16_t*>(gate_up) + int64_t(row) * 4608;
+        const uint16_t* up_row = gate_row + 2304;
+        int8_t* out_row = act_out + int64_t(row) * 2304;
+        uint32_t act_pk[18];
+        float row_max = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int base = c * 512 + lane * 8;
+            const uint4 g4 = load_nt_u4(gate_row + base);
+            const uint4 u4 = load_nt_u4(up_row + base);
+            const uint32_t gw[4] = {g4.x, g4.y, g4.z, g4.w};
+            const uint32_t uw[4] = {u4.x, u4.y, u4.z, u4.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t v0 = swiglu_clamp_bf16_bits(static_cast<uint16_t>(gw[k]), static_cast<uint16_t>(uw[k]), limit_bf16);
+                const uint16_t v1 = swiglu_clamp_bf16_bits(static_cast<uint16_t>(gw[k] >> 16), static_cast<uint16_t>(uw[k] >> 16), limit_bf16);
+                act_pk[c * 4 + k] = static_cast<uint32_t>(v0) | (static_cast<uint32_t>(v1) << 16);
+                row_max = fmaxf(row_max, fmaxf(fabsf(bf16_bits_to_float(v0)), fabsf(bf16_bits_to_float(v1))));
+            }
+        }
+        {
+            const int base = 2048 + lane * 4;
+            const uint2 g2 = load_nt_u2(gate_row + base);
+            const uint2 u2 = load_nt_u2(up_row + base);
+            const uint32_t gw[2] = {g2.x, g2.y};
+            const uint32_t uw[2] = {u2.x, u2.y};
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint16_t v0 = swiglu_clamp_bf16_bits(static_cast<uint16_t>(gw[k]), static_cast<uint16_t>(uw[k]), limit_bf16);
+                const uint16_t v1 = swiglu_clamp_bf16_bits(static_cast<uint16_t>(gw[k] >> 16), static_cast<uint16_t>(uw[k] >> 16), limit_bf16);
+                act_pk[16 + k] = static_cast<uint32_t>(v0) | (static_cast<uint32_t>(v1) << 16);
+                row_max = fmaxf(row_max, fmaxf(fabsf(bf16_bits_to_float(v0)), fabsf(bf16_bits_to_float(v1))));
+            }
+        }
+        #pragma unroll
+        for (int offset = 32; offset > 0; offset >>= 1) row_max = fmaxf(row_max, __shfl_xor(row_max, offset, 64));
+        const float row_absmax = fmaxf(row_max, 1.0e-10f);
+        if (lane == 0) scales_out[row] = row_absmax / 127.0f;
+        const float inv_scale = 127.0f / row_absmax;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint2 q2;
+            q2.x = quant4_bf16_pairs_rn(act_pk[c * 4 + 0], act_pk[c * 4 + 1], inv_scale);
+            q2.y = quant4_bf16_pairs_rn(act_pk[c * 4 + 2], act_pk[c * 4 + 3], inv_scale);
+            *reinterpret_cast<uint2*>(out_row + c * 512 + lane * 8) = q2;
+        }
+        *reinterpret_cast<uint32_t*>(out_row + 2048 + lane * 4) = quant4_bf16_pairs_rn(act_pk[16], act_pk[17], inv_scale);
+    }
+}
+
+void gather_routes_masked(
+    torch::Tensor sym,
+    torch::Tensor masked_m,
+    torch::Tensor work_offsets,
+    torch::Tensor inverse,
+    torch::Tensor route_weights,
+    torch::Tensor x_masked,
+    torch::Tensor scales_masked,
+    int ranks, int experts, int capacity, int topk, int hidden, int rank,
+    int active_cap = -1) {
+    const c10::cuda::CUDAGuard guard(sym.device());
+    const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank, active_cap);
+    const int local_experts = experts / ranks;
+    TORCH_CHECK(topk <= 8 && hidden == 5120 && local_experts <= 64,
+                "gather_routes_masked requires topk<=8, hidden=5120, local_experts<=64");
+    check_tensor(masked_m, sym, at::kInt, "masked_m");
+    check_tensor(work_offsets, sym, at::kInt, "work_offsets");
+    check_tensor(inverse, sym, at::kInt, "inverse");
+    check_tensor(route_weights, sym, at::kFloat, "route_weights");
+    check_tensor(x_masked, sym, at::kChar, "x_masked");
+    check_tensor(scales_masked, sym, at::kFloat, "scales_masked");
+    TORCH_CHECK(masked_m.numel() == local_experts && work_offsets.numel() == local_experts + 1,
+                "masked_m/work_offsets shape mismatch");
+    TORCH_CHECK(x_masked.dim() == 3 && x_masked.size(0) == local_experts && x_masked.size(2) == hidden,
+                "x_masked must be [local_E, M_cap, hidden]");
+    const int m_cap = static_cast<int>(x_masked.size(1));
+    TORCH_CHECK(scales_masked.numel() == int64_t(local_experts) * m_cap,
+                "scales_masked numel mismatch");
+    TORCH_CHECK(inverse.numel() == int64_t(ranks) * p.active_cap * topk &&
+                route_weights.numel() == inverse.numel(),
+                "inverse/route_weights shape mismatch");
+
+    const auto stream = at::cuda::getCurrentHIPStream();
+    TORCH_CHECK(hipMemsetAsync(masked_m.data_ptr<int>(), 0, int64_t(local_experts) * sizeof(int), stream) == hipSuccess,
+                "masked_m memset failed");
+    routes_masked_kernel<<<(ranks * p.active_cap * topk + 255) / 256, 256, 0, stream>>>(
+        (uint8_t*)sym.data_ptr(), p, m_cap,
+        masked_m.data_ptr<int>(), inverse.data_ptr<int>(), route_weights.data_ptr<float>());
+    build_masked_worklist_kernel<<<1, 64, 0, stream>>>(
+        masked_m.data_ptr<int>(), work_offsets.data_ptr<int>(), local_experts, m_cap);
+    static const int gather_nt = []() {
+        const char* e = std::getenv("MEGAMOE_W4A8_GATHER_NT");
+        return e ? std::atoi(e) : 1;
+    }();
+    // Pass local_experts=0 so gather_tokens_w64_d5120_kernel does NOT zero masked_m!
+    if (gather_nt) {
+        gather_tokens_w64_d5120_kernel<true><<<(ranks * p.active_cap + 3) / 4, 256, 0, stream>>>(
+            (uint8_t*)sym.data_ptr(), p, inverse.data_ptr<int>(),
+            reinterpret_cast<int4*>(x_masked.data_ptr<int8_t>()),
+            scales_masked.data_ptr<float>(),
+            nullptr, 0);
+    } else {
+        gather_tokens_w64_d5120_kernel<false><<<(ranks * p.active_cap + 3) / 4, 256, 0, stream>>>(
+            (uint8_t*)sym.data_ptr(), p, inverse.data_ptr<int>(),
+            reinterpret_cast<int4*>(x_masked.data_ptr<int8_t>()),
+            scales_masked.data_ptr<float>(),
+            nullptr, 0);
+    }
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "gather_routes_masked launch failed");
+}
+
+void silu_mul_clamp_quant_masked_d2304(
+    torch::Tensor gate_up,
+    float limit,
+    torch::Tensor work_offsets,
+    torch::Tensor act_out,
+    torch::Tensor scales_out) {
+    const c10::cuda::CUDAGuard guard(gate_up.device());
+    TORCH_CHECK(gate_up.is_cuda() && gate_up.is_contiguous() &&
+                gate_up.dim() == 3 && gate_up.size(2) == 4608 &&
+                gate_up.scalar_type() == at::kBFloat16,
+                "gate_up must be contiguous BF16 [local_E, M_cap, 4608]");
+    const int local_experts = static_cast<int>(gate_up.size(0));
+    const int m_cap = static_cast<int>(gate_up.size(1));
+    TORCH_CHECK(local_experts > 0 && local_experts <= 64, "local_experts must be 1..64");
+    TORCH_CHECK(act_out.is_cuda() && act_out.is_contiguous() &&
+                act_out.dim() == 3 && act_out.size(0) == local_experts &&
+                act_out.size(1) == m_cap && act_out.size(2) == 2304 &&
+                act_out.scalar_type() == at::kChar,
+                "act_out must be contiguous int8 [local_E, M_cap, 2304]");
+    TORCH_CHECK(scales_out.is_cuda() && scales_out.is_contiguous() &&
+                scales_out.numel() == int64_t(local_experts) * m_cap &&
+                scales_out.scalar_type() == at::kFloat,
+                "scales_out must be contiguous float32 [local_E, M_cap, (1)]");
+    TORCH_CHECK(work_offsets.is_cuda() && work_offsets.is_contiguous() &&
+                work_offsets.numel() == local_experts + 1 &&
+                work_offsets.scalar_type() == at::kInt,
+                "work_offsets must be contiguous int32 [local_E + 1]");
+    const int max_total_rows = local_experts * m_cap;
+    const int blocks = std::min((max_total_rows + 3) / 4, 320);
+    silu_mul_clamp_quant_masked_d2304_kernel<<<blocks, 256, 0, at::cuda::getCurrentHIPStream()>>>(
+        gate_up.data_ptr<c10::BFloat16>(), limit,
+        work_offsets.data_ptr<int32_t>(), local_experts, m_cap,
+        act_out.data_ptr<int8_t>(), scales_out.data_ptr<float>());
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "silu_mul_clamp_quant_masked_d2304 launch failed");
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("gemm", &megamoe_w4a8::m_grouped_marlin_w4a8_gemm_nt_contiguous_hipc);
     m.def("count_routes", &count_routes,
@@ -4159,4 +4418,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("build_active_pages_mask", &build_active_pages_mask_hip);
     m.def("nonzero_static_int32", &nonzero_static_int32_hip);
     m.def("engram_gate_bf16_d5120_hc4", &engram_gate_bf16_d5120_hc4);
+    m.def("gather_routes_masked", &gather_routes_masked,
+          py::arg("sym"), py::arg("masked_m"), py::arg("work_offsets"),
+          py::arg("inverse"), py::arg("route_weights"),
+          py::arg("x_masked"), py::arg("scales_masked"),
+          py::arg("ranks"), py::arg("experts"), py::arg("capacity"),
+          py::arg("topk"), py::arg("hidden"), py::arg("rank"),
+          py::arg("active_cap") = -1);
+    m.def("silu_mul_clamp_quant_masked_d2304", &silu_mul_clamp_quant_masked_d2304,
+          py::arg("gate_up"), py::arg("limit"), py::arg("work_offsets"),
+          py::arg("act_out"), py::arg("scales_out"));
 }

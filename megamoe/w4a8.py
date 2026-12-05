@@ -53,6 +53,17 @@ def _get_deepgemm_w4a8_hipc_op():
     return _DEEPGEMM_W4A8_HIPC_OP
 
 
+_DEEPGEMM_W4A8_MASKED_HIPC_FN = None
+
+
+def _get_deepgemm_w4a8_masked_hipc_fn():
+    global _DEEPGEMM_W4A8_MASKED_HIPC_FN
+    if _DEEPGEMM_W4A8_MASKED_HIPC_FN is None:
+        import deepgemm
+        _DEEPGEMM_W4A8_MASKED_HIPC_FN = deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc
+    return _DEEPGEMM_W4A8_MASKED_HIPC_FN
+
+
 def grouped_gemm(x, weight, out, indices, *, block_m=64, n_loop=4, mode_override=None):
     """Expert-contiguous GEMM; segment starts must be aligned to ``block_m``."""
     if out.shape[0] == 0:
@@ -105,6 +116,203 @@ def _check_weights(weights, experts, n, k, device):
         raise ValueError("W4A8 weight scales must be contiguous device FP32 [E,N] or [E,N,1]")
 
 
+def _w4a8_mega_moe_masked(
+    y, l1_weights, l2_weights, sym_buffer, *,
+    activation_clamp=None, combine_group_map=None,
+    routed_scaling_factor=1.0, shared_out=None,
+    launch_shared_hook=None, active_capacity=None,
+    is_capturing=False,
+):
+    """Graph-capturable masked W4A8 HIPC MegaMoE path for Decode / Verify."""
+    p = sym_buffer
+    rank, ranks = p.group.rank(), p.group.size()
+    tokens, hidden = y.shape
+    local_experts = p.num_experts // ranks
+    intermediate = p.intermediate_hidden
+
+    if combine_group_map is not None:
+        raise ValueError("Masked W4A8 decode requires combine_group_map=None (set SGLANG_HCU_W4A8_EPLB_RANK_PARTIALS=1)")
+    if p.num_topk != 6 or hidden != 5120 or intermediate != 2304 or local_experts > 64:
+        raise ValueError(
+            f"Masked W4A8 decode expects topk=6, H=5120, I=2304, local_E<=64; "
+            f"got topk={p.num_topk}, H={hidden}, I={intermediate}, local_E={local_experts}"
+        )
+    if activation_clamp is None:
+        raise ValueError("Masked W4A8 decode requires activation_clamp")
+
+    _check_weights(l1_weights, local_experts, 2 * intermediate, hidden, y.device)
+    _check_weights(l2_weights, local_experts, hidden, intermediate, y.device)
+
+    if is_capturing or active_capacity is None or os.environ.get("MEGAMOE_W4A8_ACTIVE_CAP", "1") != "1":
+        # During CUDA graph capture, a rank replaying a small shape (e.g. bs=1 or IDLE)
+        # may run alongside peers at max_bs (up to p.num_max_tokens_per_rank), so every
+        # captured graph MUST scan up to p.num_max_tokens_per_rank.
+        eff_active_cap = p.num_max_tokens_per_rank
+    else:
+        eff_active_cap = min(p.num_max_tokens_per_rank, max(4, ((int(active_capacity) + 3) // 4) * 4))
+
+    args = (ranks, p.num_experts, p.num_max_tokens_per_rank, p.num_topk, hidden, rank)
+    active_routes = ranks * eff_active_cap * p.num_topk
+
+    if not hasattr(p, "_w4a8_inverse"):
+        p._w4a8_inverse = torch.empty(
+            ranks * p.num_max_tokens_per_rank * p.num_topk,
+            device=y.device, dtype=torch.int32,
+        )
+        p._w4a8_route_weights = torch.empty_like(p._w4a8_inverse, dtype=torch.float32)
+    inverse = p._w4a8_inverse[:active_routes]
+    route_weights = p._w4a8_route_weights[:active_routes]
+
+    # Allocate persistent masked workspaces on SymmBuffer (pointer-stable across CUDA graph replay).
+    # M_cap must cover worst-case tokens routed to a single local expert (<= ranks * num_max_tokens_per_rank).
+    m_cap_env = int(os.environ.get("MEGAMOE_W4A8_MASKED_MCAP", "0"))
+    m_cap = m_cap_env if m_cap_env > 0 else min(ranks * p.num_max_tokens_per_rank, 512)
+    m_cap = max(m_cap, ranks * eff_active_cap)
+    # Align m_cap to 64 for clean masked HIPC strides
+    m_cap = ((m_cap + 63) // 64) * 64
+    mkey = (local_experts, m_cap, hidden, intermediate)
+    mcached = getattr(p, "_w4a8_masked_workspace", None)
+    if mcached is None or mcached[0] != mkey:
+        p._w4a8_masked_workspace = None
+        masked_m = torch.empty((local_experts,), dtype=torch.int32, device=y.device)
+        work_offsets = torch.empty((local_experts + 1,), dtype=torch.int32, device=y.device)
+        x_masked = torch.empty((local_experts, m_cap, hidden), dtype=torch.int8, device=y.device)
+        x_sf_masked = torch.empty((local_experts, m_cap, 1), dtype=torch.float32, device=y.device)
+        gate_up_masked = torch.empty((local_experts, m_cap, 2 * intermediate), dtype=torch.bfloat16, device=y.device)
+        act_masked = torch.empty((local_experts, m_cap, intermediate), dtype=torch.int8, device=y.device)
+        act_sf_masked = torch.empty((local_experts, m_cap, 1), dtype=torch.float32, device=y.device)
+        down_masked = torch.empty((local_experts, m_cap, hidden), dtype=torch.bfloat16, device=y.device)
+        graph_rt_out = torch.zeros((1,), dtype=torch.int32, device=y.device)
+        mcached = (
+            mkey, masked_m, work_offsets, x_masked, x_sf_masked,
+            gate_up_masked, act_masked, act_sf_masked, down_masked, graph_rt_out,
+        )
+        p._w4a8_masked_workspace = mcached
+    (
+        _, masked_m, work_offsets, x_masked, x_sf_masked,
+        gate_up_masked, act_masked, act_sf_masked, down_masked, graph_rt_out,
+    ) = mcached
+
+    # Pre-barrier: during graph capture, propagate live runtime token count from sym_buffer.cuda_graph_num_tokens
+    if os.environ.get("MEGAMOE_SKIP_PRE_BARRIER", "0") != "1":
+        if is_capturing and getattr(p, "cuda_graph_num_tokens", None) is not None:
+            rank_barrier(
+                p,
+                rank_idx=rank,
+                num_ranks=ranks,
+                graph_runtime_num_tokens=p.cuda_graph_num_tokens,
+                graph_runtime_num_tokens_out=graph_rt_out,
+                graph_max_tokens=tokens,
+            )
+        else:
+            rank_barrier(p, rank_idx=rank, num_ranks=ranks, graph_max_tokens=tokens)
+
+    # 1. Single-pass route counting + worklist + 1-wave-per-token gather into [local_E, M_cap, H]
+    w4a8_ext.gather_routes_masked(
+        p.buffer, masked_m, work_offsets, inverse, route_weights,
+        x_masked, x_sf_masked, *args, eff_active_cap,
+    )
+
+    # 2. Masked W4A8 HIPC GEMM 1 (w13): scales must be [local_E, N, 1] (scale / 16, NO x16!)
+    masked_gemm = _get_deepgemm_w4a8_masked_hipc_fn()
+    w13_w, w13_s = l1_weights
+    w2_w, w2_s = l2_weights
+    if w13_s.dim() == 2:
+        w13_s = w13_s.unsqueeze(-1)
+    if w2_s.dim() == 2:
+        w2_s = w2_s.unsqueeze(-1)
+
+    exp_m_env = int(os.environ.get("MEGAMOE_W4A8_MASKED_EXPECTED_M", "0"))
+    if exp_m_env > 0:
+        expected_m = min(m_cap, exp_m_env)
+    else:
+        # Expected tokens per expert across all ranks: ceil(ranks * tokens_per_rank * topk / num_experts)
+        est_tok = max(tokens, 1) if is_capturing else eff_active_cap
+        expected_m = min(m_cap, max(1, (ranks * est_tok * p.num_topk + p.num_experts - 1) // p.num_experts))
+
+    def _parse_cfg(prefix):
+        m_str = os.environ.get(f"MEGAMOE_W4A8_MASKED_MODE_{prefix}", "").strip()
+        if not m_str:
+            return None
+        cfg = {"MODE": int(m_str)}
+        pm_str = os.environ.get(f"MEGAMOE_W4A8_MASKED_PM_{prefix}", "").strip()
+        if pm_str:
+            cfg["PERSISTENT_MULTIPLIER"] = int(pm_str)
+        return cfg
+
+    cfg1 = _parse_cfg("1")
+    cfg2 = _parse_cfg("2")
+
+    masked_gemm(
+        (x_masked, x_sf_masked),
+        (w13_w, w13_s),
+        gate_up_masked,
+        masked_m,
+        expected_m,
+        config=cfg1,
+    )
+
+    # 3. Flattened 1-wave-per-valid-row SwiGLU + clamp + INT8 quant
+    w4a8_ext.silu_mul_clamp_quant_masked_d2304(
+        gate_up_masked,
+        float(activation_clamp),
+        work_offsets,
+        act_masked,
+        act_sf_masked,
+    )
+
+    # 4. Masked W4A8 HIPC GEMM 2 (w2)
+    masked_gemm(
+        (act_masked, act_sf_masked),
+        (w2_w, w2_s),
+        down_masked,
+        masked_m,
+        expected_m,
+        config=cfg2,
+    )
+
+    # 5. Optional shared-expert overlap event + scatter rank partials
+    ev_shared_start = None
+    if launch_shared_hook is not None:
+        ev_shared_start = getattr(p, "_w4a8_ev_shared_start", None)
+        if ev_shared_start is None:
+            ev_shared_start = torch.cuda.Event()
+            p._w4a8_ev_shared_start = ev_shared_start
+        ev_shared_start.record(torch.cuda.current_stream())
+
+    w4a8_ext.scatter_rank_partials(
+        p.buffer,
+        inverse,
+        route_weights,
+        down_masked.view(local_experts * m_cap, hidden),
+        *args,
+        eff_active_cap,
+    )
+    if launch_shared_hook is not None:
+        p._w4a8_pending_shared_ev = ev_shared_start
+
+    # 6. Post-scatter barrier + combine
+    rank_barrier(p, rank_idx=rank, num_ranks=ranks, barrier_signal_slot_base=20)
+    if launch_shared_hook is not None:
+        ev_start = getattr(p, "_w4a8_pending_shared_ev", None)
+        p._w4a8_pending_shared_ev = None
+        hook_out = launch_shared_hook(ev_start)
+        if shared_out is None and hook_out is not None:
+            shared_out = hook_out
+
+    if tokens:
+        w4a8_ext.combine_routes(
+            p.buffer,
+            None,
+            y,
+            *args,
+            True,
+            True,
+            float(routed_scaling_factor),
+            shared_out,
+        )
+
+
 def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
                   cumulative_local_expert_recv_stats=None, *, activation_clamp=None,
                   combine_group_map=None, gemm_config=None,
@@ -120,7 +328,21 @@ def w4a8_mega_moe(y, l1_weights, l2_weights, sym_buffer,
     """
     if sym_buffer.quant_mode != "w4a8":
         raise ValueError("W4A8 requires SymmBuffer(quant_mode='w4a8')")
-    if torch.cuda.is_current_stream_capturing():
+    is_capturing = torch.cuda.is_current_stream_capturing()
+    if os.environ.get("MEGAMOE_W4A8_MASKED_DECODE", "0") == "1":
+        if cumulative_local_expert_recv_stats is not None:
+            raise NotImplementedError("Use SGLang's logical expert distribution recorder for offline EPLB")
+        return _w4a8_mega_moe_masked(
+            y, l1_weights, l2_weights, sym_buffer,
+            activation_clamp=activation_clamp,
+            combine_group_map=combine_group_map,
+            routed_scaling_factor=routed_scaling_factor,
+            shared_out=shared_out,
+            launch_shared_hook=launch_shared_hook,
+            active_capacity=active_capacity,
+            is_capturing=is_capturing,
+        )
+    if is_capturing:
         raise ValueError("W4A8 HIPC currently supports eager prefill only")
     p = sym_buffer
     rank, ranks = p.group.rank(), p.group.size()
