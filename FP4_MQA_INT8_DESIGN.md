@@ -1,0 +1,9 @@
+# FP4 MQA INT8 prototype (gfx936)
+
+`fp4_mqa_int8_gfx936.cu` provides a standalone graph-safe reference path. `quantize_q_int8` computes symmetric per-32-channel scales (`max(abs(q))/127`) and rounds BF16 Q to signed int8. `fp4_mqa_logits_int8` consumes packed E2M1 K (`[L,64]`, two 4-bit values per byte), UE8M0 scales packed in int32 (`[L]`), and multiplies each 32-channel group in integer arithmetic before applying `q_scale * 2**(sk-128)`.
+
+The production replacement should use four `__builtin_amdgcn_mmac_i32_16x16x32i8` operations per 128-D K row. On gfx936 the intrinsic is exposed by `hcu_mmac.h` as `HCU_MMAC_I32_I8`; each wave instruction computes a 16x16 output tile with K=32, signed i8 operands and i32 accumulators. Origami reports 8 matrix instructions/issue group for this instruction. K's E2M1 magnitudes are exact signed integers `{0,1,2,3,4,6,8,12}`, so no FP4 decode error is introduced; only Q rounding contributes error.
+
+Per-block-32 Q scale is preferred: four scales preserve outlier locality and permit independent `int32 -> float` epilogues. A single per-head scale reduces metadata but can lose >0.5% top-k recall under channel outliers. Q staging cost is 4 KB per row and 24 KB for six rows, allowing LDS row reuse while scanning each K tile once. For TB=8 candidate mode, reuse is still beneficial but candidate table indirection and low arithmetic intensity make memory coalescing the limiting factor.
+
+Integration sketch: import the extension lazily in `deepseek_v4_backend.py`; gate by `SGLANG_HCU_FP4_MQA_INT8=1` and gfx936; quantize RoPE BF16 Q once per indexer layer, then call the logits function with existing `ks/ke` and candidate block vectors. Keep LightOp fallback when extension import/shape checks fail. Restart P/D then router only after parity and top-k validation.

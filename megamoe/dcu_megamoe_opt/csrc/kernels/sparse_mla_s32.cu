@@ -854,7 +854,7 @@ __device__ __forceinline__ void store_acco_bf16_row(
     }
 }
 
-template <bool Fnuz, bool SplitK>
+template <bool Fnuz, bool SplitK, bool FuseQRoPE = false, bool FuseWoaOut = false, typename PosT = int32_t>
 __global__ void __launch_bounds__(256, 3)
 sparse_mla_fp8_decode_kernel(
     const bf16_t* __restrict__ q_ptr,
@@ -872,7 +872,11 @@ sparse_mla_fp8_decode_kernel(
     void* __restrict__ out_ptr,
     float* __restrict__ lse_ptr,
     int s_q, int h_q, int stride_q_s, int stride_q_h,
-    float sm_scale_log2, int num_splits)
+    float sm_scale_log2, int num_splits,
+    const float* __restrict__ freqs_real_ptr = nullptr,
+    const PosT* __restrict__ positions_ptr = nullptr,
+    int64_t stride_fr = 0,
+    int woa_pitch = 4096)
 {
     __shared__ bf16_t kv_lds[16 * 512];
     const int tidx = threadIdx.x;
@@ -929,6 +933,15 @@ sparse_mla_fp8_decode_kernel(
     for (int i = 0; i < 16; ++i) {
         q_reg[i].v8 = reinterpret_cast<bf16x8_t>(
             __builtin_amdgcn_buffer_load_dwordx4(desc_q, q_row, q_col_base + i * 64, false, false));
+    }
+    int64_t pos = 0;
+    if constexpr (FuseQRoPE || FuseWoaOut) {
+        pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+    }
+    if constexpr (FuseQRoPE) {
+        const float4* fr = reinterpret_cast<const float4*>(freqs_real_ptr + pos * stride_fr);
+        apply_fwd_rope_bf16x8(q_reg[14], __ldg(fr + g * 2), __ldg(fr + g * 2 + 1));
+        apply_fwd_rope_bf16x8(q_reg[15], __ldg(fr + 8 + g * 2), __ldg(fr + 8 + g * 2 + 1));
     }
 
     f32x4_t acco[32];
@@ -1054,8 +1067,61 @@ sparse_mla_fp8_decode_kernel(
                 total_scale *= (sink_delta >= 0.0f ? 1.0f : e) / (1.0f + e);
             }
         }
-        bf16_t* gO_row = reinterpret_cast<bf16_t*>(out_ptr) + (static_cast<int64_t>(s_q_idx) * h_q + head_idx) * 512;
-        store_acco_bf16_row(acco, total_scale, g, gO_row);
+        if constexpr (FuseWoaOut) {
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                acco[i].x *= total_scale; acco[i].y *= total_scale;
+                acco[i].z *= total_scale; acco[i].w *= total_scale;
+            }
+            const float2* fr_f2 = reinterpret_cast<const float2*>(freqs_real_ptr + pos * stride_fr);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f14 = __ldg(fr_f2 + k * 4 + g);
+                float x0 = acco[28][k], x1 = acco[29][k];
+                acco[28][k] = x0 * f14.x + x1 * f14.y;
+                acco[29][k] = x1 * f14.x - x0 * f14.y;
+                float2 f15 = __ldg(fr_f2 + 16 + k * 4 + g);
+                float y0 = acco[30][k], y1 = acco[31][k];
+                acco[30][k] = y0 * f15.x + y1 * f15.y;
+                acco[31][k] = y1 * f15.x - y0 * f15.y;
+            }
+            float row_max = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                row_max = fmaxf(row_max, fmaxf(fabsf(acco[i].x), fabsf(acco[i].y)));
+                row_max = fmaxf(row_max, fmaxf(fabsf(acco[i].z), fabsf(acco[i].w)));
+            }
+            row_max = fmaxf(row_max, __shfl_xor(row_max, 1, 64));
+            row_max = fmaxf(row_max, __shfl_xor(row_max, 2, 64));
+            row_max = fmaxf(row_max, __shfl_xor(row_max, 4, 64));
+            row_max = fmaxf(row_max, __shfl_xor(row_max, 16, 64));
+            row_max = fmaxf(row_max, __shfl_xor(row_max, 32, 64));
+            const float row_absmax = fmaxf(row_max, 1.0e-10f);
+            const int grp = warp_idx * 2 + (row_m >> 3);
+            const int local_h = row_m & 7;
+            const int64_t out_row_idx = static_cast<int64_t>(s_q_idx) * 8 + grp;
+            if (local_h == 0 && g == 0) lse_ptr[out_row_idx] = row_absmax / 127.0f;
+            const float inv_scale = 127.0f / row_absmax;
+            int8_t* dst_head = reinterpret_cast<int8_t*>(out_ptr) + out_row_idx * woa_pitch + local_h * 512;
+            #pragma unroll
+            for (int ni = 0; ni < 16; ++ni) {
+                uint32_t p0 = quant_f32_to_u8(acco[ni * 2][0], inv_scale) | (quant_f32_to_u8(acco[ni * 2 + 1][0], inv_scale) << 8);
+                uint32_t p1 = quant_f32_to_u8(acco[ni * 2][1], inv_scale) | (quant_f32_to_u8(acco[ni * 2 + 1][1], inv_scale) << 8);
+                uint32_t p2 = quant_f32_to_u8(acco[ni * 2][2], inv_scale) | (quant_f32_to_u8(acco[ni * 2 + 1][2], inv_scale) << 8);
+                uint32_t p3 = quant_f32_to_u8(acco[ni * 2][3], inv_scale) | (quant_f32_to_u8(acco[ni * 2 + 1][3], inv_scale) << 8);
+                uint32_t send16 = ((g & 1) ? p0 : p1) | (((g & 1) ? p2 : p3) << 16);
+                uint32_t recv16 = __shfl_xor(send16, 16, 64);
+                uint32_t r0 = recv16 & 0xFFFFu, r1 = recv16 >> 16;
+                uint32_t w01 = (g & 1) ? (r0 | (p1 << 16)) : (p0 | (r0 << 16));
+                uint32_t w23 = (g & 1) ? (r1 | (p3 << 16)) : (p2 | (r1 << 16));
+                uint32_t recv32 = __shfl_xor((g & 2) ? w01 : w23, 32, 64);
+                u32x2_t out8 = ((g & 2) == 0) ? u32x2_t{w01, recv32} : u32x2_t{recv32, w23};
+                *reinterpret_cast<u32x2_t*>(dst_head + ni * 32 + g * 8) = out8;
+            }
+        } else {
+            bf16_t* gO_row = reinterpret_cast<bf16_t*>(out_ptr) + (static_cast<int64_t>(s_q_idx) * h_q + head_idx) * 512;
+            store_acco_bf16_row(acco, total_scale, g, gO_row);
+        }
     }
 }
 
@@ -1287,6 +1353,304 @@ at::Tensor fp8_decode(
     return out;
 }
 
+
+template <typename T> struct PosTag { using type = T; };
+
+template <typename PosT>
+__global__ void __launch_bounds__(256)
+sparse_mla_splitk_combine_woa_int8_kernel(
+    const bf16_t* __restrict__ partial_o,
+    const float* __restrict__ partial_lse,
+    const float* __restrict__ attn_sink_ptr,
+    const float* __restrict__ freqs_real_ptr,
+    const PosT* __restrict__ positions_ptr,
+    int8_t* __restrict__ q_out_ptr,
+    float* __restrict__ xs_out_ptr,
+    int s_q, int h_q, int num_splits,
+    int64_t stride_fr, int woa_pitch)
+{
+    __shared__ float s_gmax[4];
+    const int s_q_idx = blockIdx.x;
+    const int grp = blockIdx.y;
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int64_t split_stride_qh = static_cast<int64_t>(s_q) * h_q;
+
+    float4 f0 = make_float4(1.f, 0.f, 1.f, 0.f);
+    float4 f1 = make_float4(1.f, 0.f, 1.f, 0.f);
+    if (lane >= 56) {
+        const int64_t pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+        const float4* fr4 = reinterpret_cast<const float4*>(freqs_real_ptr + pos * stride_fr + (lane - 56) * 8);
+        f0 = __ldg(fr4);
+        f1 = __ldg(fr4 + 1);
+    }
+
+    float v[2][8];
+    float mx = 0.0f;
+    #pragma unroll
+    for (int hi = 0; hi < 2; ++hi) {
+        const int local_h = wave * 2 + hi;
+        const int head_idx = grp * 8 + local_h;
+        const int64_t qh = static_cast<int64_t>(s_q_idx) * h_q + head_idx;
+
+        float max_lse = -INFINITY;
+        for (int sp = 0; sp < num_splits; ++sp) {
+            const float ls = partial_lse[sp * split_stride_qh + qh];
+            if (ls > max_lse) max_lse = ls;
+        }
+
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[hi][i] = 0.0f;
+
+        if (max_lse > -INFINITY) {
+            float sum_w = 0.0f;
+            for (int sp = 0; sp < num_splits; ++sp) {
+                const float ls = partial_lse[sp * split_stride_qh + qh];
+                if (ls > -INFINITY) {
+                    const float w = __builtin_amdgcn_exp2f((ls - max_lse) * LOG2E_F);
+                    sum_w += w;
+                    const u32x4_t raw = *reinterpret_cast<const u32x4_t*>(
+                        partial_o + (sp * split_stride_qh + qh) * 512 + lane * 8);
+                    v[hi][0] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[0] & 0xFFFFu));
+                    v[hi][1] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[0] >> 16));
+                    v[hi][2] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[1] & 0xFFFFu));
+                    v[hi][3] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[1] >> 16));
+                    v[hi][4] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[2] & 0xFFFFu));
+                    v[hi][5] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[2] >> 16));
+                    v[hi][6] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[3] & 0xFFFFu));
+                    v[hi][7] += w * bf16_bits_to_float(static_cast<uint16_t>(raw[3] >> 16));
+                }
+            }
+            float total_scale = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+            const float total_lse = max_lse + __logf(sum_w);
+            if (attn_sink_ptr && sum_w > 0.0f) {
+                float sink_val = __ldg(attn_sink_ptr + head_idx);
+                if (is_pos_inf(sink_val)) total_scale = 0.0f;
+                else if (!is_pos_inf(total_lse)) {
+                    float sink_delta = (total_lse - sink_val) * LOG2E_F;
+                    float e = __builtin_amdgcn_exp2f(-fabsf(sink_delta));
+                    total_scale *= (sink_delta >= 0.0f ? 1.0f : e) / (1.0f + e);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v[hi][i] *= total_scale;
+
+            if (lane >= 56) {
+                auto inv_rot = [](float& a, float& b, float c, float s) {
+                    float na = a * c + b * s;
+                    float nb = b * c - a * s;
+                    a = na; b = nb;
+                };
+                inv_rot(v[hi][0], v[hi][1], f0.x, f0.y);
+                inv_rot(v[hi][2], v[hi][3], f0.z, f0.w);
+                inv_rot(v[hi][4], v[hi][5], f1.x, f1.y);
+                inv_rot(v[hi][6], v[hi][7], f1.z, f1.w);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mx = fmaxf(mx, fabsf(v[hi][i]));
+    }
+
+    #pragma unroll
+    for (int mask = 32; mask > 0; mask >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, mask, 64));
+    }
+    if (lane == 0) s_gmax[wave] = mx;
+    __syncthreads();
+
+    const float gmax = fmaxf(fmaxf(s_gmax[0], s_gmax[1]), fmaxf(s_gmax[2], s_gmax[3]));
+    const float row_absmax = fmaxf(gmax, 1.0e-10f);
+    const int64_t out_row_idx = static_cast<int64_t>(s_q_idx) * 8 + grp;
+    if (wave == 0 && lane == 0) xs_out_ptr[out_row_idx] = row_absmax / 127.0f;
+    const float inv_scale = 127.0f / row_absmax;
+
+    #pragma unroll
+    for (int hi = 0; hi < 2; ++hi) {
+        const int local_h = wave * 2 + hi;
+        uint32_t w0 = quant_f32_to_u8(v[hi][0], inv_scale)
+                    | (quant_f32_to_u8(v[hi][1], inv_scale) << 8)
+                    | (quant_f32_to_u8(v[hi][2], inv_scale) << 16)
+                    | (quant_f32_to_u8(v[hi][3], inv_scale) << 24);
+        uint32_t w1 = quant_f32_to_u8(v[hi][4], inv_scale)
+                    | (quant_f32_to_u8(v[hi][5], inv_scale) << 8)
+                    | (quant_f32_to_u8(v[hi][6], inv_scale) << 16)
+                    | (quant_f32_to_u8(v[hi][7], inv_scale) << 24);
+        int8_t* dst = q_out_ptr + out_row_idx * woa_pitch + local_h * 512 + lane * 8;
+        *reinterpret_cast<u32x2_t*>(dst) = u32x2_t{w0, w1};
+    }
+}
+
+std::pair<at::Tensor, at::Tensor> fp8_decode_woa_int8(
+    const at::Tensor &q,
+    const at::Tensor &swa_k_cache,
+    const at::Tensor &swa_indices,
+    const std::optional<at::Tensor> &swa_topk_length,
+    const std::optional<at::Tensor> &extra_k_cache,
+    const std::optional<at::Tensor> &extra_indices,
+    const std::optional<at::Tensor> &extra_topk_length,
+    float sm_scale,
+    const std::optional<at::Tensor> &attn_sink,
+    const at::Tensor &freqs_real,
+    const at::Tensor &positions,
+    int woa_pitch,
+    bool fp8_fnuz,
+    int split_k,
+    const std::optional<at::Tensor> &partial_o_buf,
+    const std::optional<at::Tensor> &partial_lse_buf)
+{
+    TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3, "q must be CUDA BF16 [s_q, 64, 512]");
+    TORCH_CHECK(q.size(1) == 64 && q.size(2) == 512 && q.stride(2) == 1, "fp8_decode_woa_int8 requires h_q == 64, d == 512");
+    TORCH_CHECK(woa_pitch >= 4096 && (woa_pitch % 8) == 0, "woa_pitch must be >= 4096 and multiple of 8");
+    TORCH_CHECK(freqs_real.is_cuda() && freqs_real.scalar_type() == at::kFloat && freqs_real.dim() == 2 &&
+                freqs_real.size(1) == 64 && freqs_real.stride(1) == 1, "freqs_real must be fp32 [max_pos, 64]");
+    TORCH_CHECK(positions.is_cuda() && positions.is_contiguous() && positions.dim() == 1 &&
+                positions.size(0) >= q.size(0) && (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong),
+                "positions must be int32/int64 [s_q]");
+    TORCH_CHECK(swa_k_cache.is_cuda() && swa_k_cache.element_size() == 1 && swa_k_cache.dim() == 4 &&
+                swa_k_cache.size(2) == 1 && swa_k_cache.size(3) == 584 &&
+                swa_k_cache.stride(3) == 1 && swa_k_cache.stride(2) == 584 && swa_k_cache.stride(1) == 584,
+                "swa_k_cache invalid");
+    TORCH_CHECK(swa_indices.is_cuda() && swa_indices.scalar_type() == at::kInt &&
+                (swa_indices.dim() == 2 || (swa_indices.dim() == 3 && swa_indices.size(1) == 1)) &&
+                swa_indices.size(0) == q.size(0) && swa_indices.stride(-1) == 1, "swa_indices invalid");
+
+    at::DeviceGuard guard(q.device());
+    const int s_q = static_cast<int>(q.size(0));
+    const int h_q = 64;
+    at::Tensor qstorage = torch::empty({s_q, 8, woa_pitch}, q.options().dtype(at::kChar));
+    at::Tensor xs = torch::empty({s_q, 8, 1}, q.options().dtype(at::kFloat));
+    if (s_q == 0) return {qstorage.slice(2, 0, 4096), xs};
+
+    const int swa_num_pages = static_cast<int>(swa_k_cache.size(0));
+    const int swa_page_size = static_cast<int>(swa_k_cache.size(1));
+    const int swa_page_shift = ((swa_page_size & (swa_page_size - 1)) == 0) ? __builtin_ctz(swa_page_size) : -1;
+    const int64_t swa_page_stride = swa_k_cache.stride(0);
+    const int swa_topk = static_cast<int>(swa_indices.size(-1));
+    const int swa_idx_stride = static_cast<int>(swa_indices.stride(0));
+    const int32_t* swa_tkl_ptr = nullptr;
+    if (swa_topk_length.has_value()) {
+        TORCH_CHECK(swa_topk_length->is_cuda() && swa_topk_length->scalar_type() == at::kInt &&
+                    swa_topk_length->numel() >= s_q && swa_topk_length->is_contiguous(), "swa_topk_length invalid");
+        swa_tkl_ptr = swa_topk_length->data_ptr<int32_t>();
+    }
+
+    const uint8_t* extra_cache_ptr = nullptr;
+    const int32_t* extra_idx_ptr = nullptr;
+    const int32_t* extra_tkl_ptr = nullptr;
+    int extra_num_pages = 0, extra_page_size = 1, extra_page_shift = 0, extra_topk = 0, extra_idx_stride = 0;
+    int64_t extra_page_stride = 0;
+    if (extra_k_cache.has_value() && extra_indices.has_value()) {
+        TORCH_CHECK(extra_k_cache->is_cuda() && extra_k_cache->element_size() == 1 && extra_k_cache->dim() == 4 &&
+                    extra_k_cache->size(2) == 1 && extra_k_cache->size(3) == 584 &&
+                    extra_k_cache->stride(3) == 1 && extra_k_cache->stride(2) == 584 && extra_k_cache->stride(1) == 584,
+                    "extra_k_cache invalid");
+        TORCH_CHECK(extra_indices->is_cuda() && extra_indices->scalar_type() == at::kInt &&
+                    (extra_indices->dim() == 2 || (extra_indices->dim() == 3 && extra_indices->size(1) == 1)) &&
+                    extra_indices->size(0) == s_q && extra_indices->stride(-1) == 1, "extra_indices invalid");
+        extra_cache_ptr = reinterpret_cast<const uint8_t*>(extra_k_cache->data_ptr());
+        extra_idx_ptr = extra_indices->data_ptr<int32_t>();
+        extra_num_pages = static_cast<int>(extra_k_cache->size(0));
+        extra_page_size = static_cast<int>(extra_k_cache->size(1));
+        extra_page_shift = ((extra_page_size & (extra_page_size - 1)) == 0) ? __builtin_ctz(extra_page_size) : -1;
+        extra_page_stride = extra_k_cache->stride(0);
+        extra_topk = static_cast<int>(extra_indices->size(-1));
+        extra_idx_stride = static_cast<int>(extra_indices->stride(0));
+        if (extra_topk_length.has_value()) {
+            TORCH_CHECK(extra_topk_length->is_cuda() && extra_topk_length->scalar_type() == at::kInt &&
+                        extra_topk_length->numel() >= s_q && extra_topk_length->is_contiguous(), "extra_topk_length invalid");
+            extra_tkl_ptr = extra_topk_length->data_ptr<int32_t>();
+        }
+    }
+
+    const float* sink_ptr = nullptr;
+    if (attn_sink.has_value()) {
+        TORCH_CHECK(attn_sink->is_cuda() && attn_sink->scalar_type() == at::kFloat &&
+                    attn_sink->numel() >= h_q && attn_sink->is_contiguous(), "attn_sink invalid");
+        sink_ptr = attn_sink->data_ptr<float>();
+    }
+
+    if (split_k <= 0) {
+        const int base_ctas = s_q;
+        if (extra_cache_ptr == nullptr) {
+            split_k = (base_ctas >= 48) ? 1 : ((base_ctas >= 32) ? 2 : std::min(4, std::max(1, 240 / base_ctas)));
+        } else {
+            const int max_sk = std::max(1, (swa_topk + extra_topk + 63) / 64);
+            split_k = std::min(std::min(max_sk, 10), std::max(1, 240 / base_ctas));
+        }
+    }
+    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+    const int64_t stride_fr = freqs_real.stride(0);
+
+    auto launch = [&](auto fnuz_tag, auto split_tag, auto pos_tag) {
+        constexpr bool FN = decltype(fnuz_tag)::value;
+        constexpr bool SP = decltype(split_tag)::value;
+        using PosT = typename decltype(pos_tag)::type;
+        const PosT* pos_ptr = positions.data_ptr<PosT>();
+        if constexpr (!SP) {
+            dim3 grid(1, s_q, 1);
+            dim3 block(256, 1, 1);
+            sparse_mla_fp8_decode_kernel<FN, false, true, true, PosT><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const bf16_t*>(q.data_ptr()),
+                reinterpret_cast<const uint8_t*>(swa_k_cache.data_ptr()),
+                swa_indices.data_ptr<int32_t>(), swa_tkl_ptr,
+                swa_num_pages, swa_page_size, swa_page_shift, swa_page_stride,
+                swa_topk, swa_idx_stride,
+                extra_cache_ptr, extra_idx_ptr, extra_tkl_ptr,
+                extra_num_pages, extra_page_size, extra_page_shift, extra_page_stride,
+                extra_topk, extra_idx_stride,
+                sink_ptr, qstorage.data_ptr(), xs.data_ptr<float>(),
+                s_q, h_q, static_cast<int>(q.stride(0)), static_cast<int>(q.stride(1)),
+                sm_scale * LOG2E_F, 1,
+                freqs_real.data_ptr<float>(), pos_ptr, stride_fr, woa_pitch);
+        } else {
+            const int64_t need_o = static_cast<int64_t>(split_k) * s_q * h_q * 512;
+            const int64_t need_lse = static_cast<int64_t>(split_k) * s_q * h_q;
+            at::Tensor partial_o = (partial_o_buf.has_value() && partial_o_buf->numel() >= need_o &&
+                partial_o_buf->scalar_type() == at::kBFloat16 && partial_o_buf->is_contiguous())
+                ? *partial_o_buf : torch::empty({split_k, s_q, h_q, 512}, q.options().dtype(at::kBFloat16));
+            at::Tensor partial_lse = (partial_lse_buf.has_value() && partial_lse_buf->numel() >= need_lse &&
+                partial_lse_buf->scalar_type() == at::kFloat && partial_lse_buf->is_contiguous())
+                ? *partial_lse_buf : torch::empty({split_k, s_q, h_q}, q.options().dtype(at::kFloat));
+            dim3 grid(1, s_q, split_k);
+            dim3 block(256, 1, 1);
+            sparse_mla_fp8_decode_kernel<FN, true, true, false, PosT><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const bf16_t*>(q.data_ptr()),
+                reinterpret_cast<const uint8_t*>(swa_k_cache.data_ptr()),
+                swa_indices.data_ptr<int32_t>(), swa_tkl_ptr,
+                swa_num_pages, swa_page_size, swa_page_shift, swa_page_stride,
+                swa_topk, swa_idx_stride,
+                extra_cache_ptr, extra_idx_ptr, extra_tkl_ptr,
+                extra_num_pages, extra_page_size, extra_page_shift, extra_page_stride,
+                extra_topk, extra_idx_stride,
+                nullptr, partial_o.data_ptr(), partial_lse.data_ptr<float>(),
+                s_q, h_q, static_cast<int>(q.stride(0)), static_cast<int>(q.stride(1)),
+                sm_scale * LOG2E_F, split_k,
+                freqs_real.data_ptr<float>(), pos_ptr, stride_fr, woa_pitch);
+            dim3 cgrid(s_q, 8, 1);
+            dim3 cblock(256, 1, 1);
+            sparse_mla_splitk_combine_woa_int8_kernel<PosT><<<cgrid, cblock, 0, stream>>>(
+                reinterpret_cast<const bf16_t*>(partial_o.data_ptr()), partial_lse.data_ptr<float>(),
+                sink_ptr, freqs_real.data_ptr<float>(), pos_ptr,
+                qstorage.data_ptr<int8_t>(), xs.data_ptr<float>(),
+                s_q, h_q, split_k, stride_fr, woa_pitch);
+        }
+    };
+
+    auto dispatch_pos = [&](auto fnuz_tag, auto split_tag) {
+        if (positions.scalar_type() == at::kInt) launch(fnuz_tag, split_tag, PosTag<int32_t>{});
+        else                                     launch(fnuz_tag, split_tag, PosTag<int64_t>{});
+    };
+    if (split_k == 1) {
+        if (fp8_fnuz) dispatch_pos(std::true_type{}, std::false_type{});
+        else          dispatch_pos(std::false_type{}, std::false_type{});
+    } else {
+        if (fp8_fnuz) dispatch_pos(std::true_type{}, std::true_type{});
+        else          dispatch_pos(std::false_type{}, std::true_type{});
+    }
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "sparse_mla_fp8_decode_woa_int8 launch failed");
+    return {qstorage.slice(2, 0, 4096), xs};
+}
+
 } // namespace sparse_mla_s32
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1303,6 +1667,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("extra_topk_length") = std::nullopt,
           py::arg("sm_scale") = 1.0f,
           py::arg("attn_sink") = std::nullopt,
+          py::arg("fp8_fnuz") = false,
+          py::arg("split_k") = 0,
+          py::arg("partial_o_buf") = std::nullopt,
+          py::arg("partial_lse_buf") = std::nullopt);
+    m.def("fp8_decode_woa_int8", &sparse_mla_s32::fp8_decode_woa_int8,
+          "Fused Q-RoPE + Direct-FP8 Sparse MLA Decode + O-InvRoPE + Token-Major Pitched wo_a INT8 Quant",
+          py::arg("q"), py::arg("swa_k_cache"), py::arg("swa_indices"),
+          py::arg("swa_topk_length") = std::nullopt,
+          py::arg("extra_k_cache") = std::nullopt,
+          py::arg("extra_indices") = std::nullopt,
+          py::arg("extra_topk_length") = std::nullopt,
+          py::arg("sm_scale") = 1.0f,
+          py::arg("attn_sink") = std::nullopt,
+          py::arg("freqs_real"),
+          py::arg("positions"),
+          py::arg("woa_pitch") = 4096,
           py::arg("fp8_fnuz") = false,
           py::arg("split_k") = 0,
           py::arg("partial_o_buf") = std::nullopt,

@@ -3,9 +3,10 @@
 # Builds:
 #   - megamoe.dcu_megamoe_opt.w4a8_ext           (via setup.py, MEGAMOE_BUILD_W4A8=1)
 #   - megamoe.dcu_megamoe_opt.sparse_mla_s32_ext (via build_sparse_mla_s32.sh / aicc)
+#   - megamoe.dcu_megamoe_opt.fp4_mqa_int8_ext   (via build_fp4_mqa_int8.sh / aicc)
 #
 # Usage:
-#   ./build_kernels.sh [all|w4a8|sparse_mla|check] [--clean] [--arch gfx936] [--jobs 16] [--no-check]
+#   ./build_kernels.sh [all|w4a8|sparse_mla|fp4_mqa_int8|check] [--clean] [--arch gfx936] [--jobs 16] [--no-check]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,10 +21,11 @@ usage() {
 Usage: $(basename "$0") [TARGET] [OPTIONS]
 
 Targets:
-  all         Build w4a8_ext and sparse_mla_s32_ext (default)
-  w4a8        Build only megamoe.dcu_megamoe_opt.w4a8_ext
-  sparse_mla  Build only megamoe.dcu_megamoe_opt.sparse_mla_s32_ext
-  check       Skip build; verify in-place .so loading and exported symbols
+  all           Build w4a8_ext, sparse_mla_s32_ext, and fp4_mqa_int8_ext (default)
+  w4a8          Build only megamoe.dcu_megamoe_opt.w4a8_ext
+  sparse_mla    Build only megamoe.dcu_megamoe_opt.sparse_mla_s32_ext
+  fp4_mqa_int8  Build only megamoe.dcu_megamoe_opt.fp4_mqa_int8_ext
+  check         Skip build; verify in-place .so loading and exported symbols
 
 Options:
   --clean       Remove build/ directory before compiling w4a8_ext
@@ -36,7 +38,7 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    all|w4a8|sparse_mla|check)
+    all|w4a8|sparse_mla|fp4_mqa_int8|check)
       TARGET="$1"; shift ;;
     --clean)
       CLEAN=1; shift ;;
@@ -58,7 +60,7 @@ done
 cd "$ROOT"
 
 build_w4a8() {
-  echo "=== [1/2] Building w4a8_ext (arch=${ARCH}, jobs=${JOBS}, clean=${CLEAN}) ==="
+  echo "=== [1/3] Building w4a8_ext (arch=${ARCH}, jobs=${JOBS}, clean=${CLEAN}) ==="
   local t0=$SECONDS
   if [[ "$CLEAN" == "1" ]]; then
     rm -rf "$ROOT/build"
@@ -69,10 +71,17 @@ build_w4a8() {
 }
 
 build_sparse_mla() {
-  echo "=== [2/2] Building sparse_mla_s32_ext (arch=${ARCH}) ==="
+  echo "=== [2/3] Building sparse_mla_s32_ext (arch=${ARCH}) ==="
   local t0=$SECONDS
   PYTORCH_ROCM_ARCH="$ARCH" bash "$ROOT/build_sparse_mla_s32.sh"
   echo "=== sparse_mla_s32_ext built in $((SECONDS - t0))s ==="
+}
+
+build_fp4_mqa_int8() {
+  echo "=== [3/3] Building fp4_mqa_int8_ext (arch=${ARCH}) ==="
+  local t0=$SECONDS
+  PYTORCH_ROCM_ARCH="$ARCH" bash "$ROOT/build_fp4_mqa_int8.sh"
+  echo "=== fp4_mqa_int8_ext built in $((SECONDS - t0))s ==="
 }
 
 verify_extensions() {
@@ -82,7 +91,6 @@ import hashlib
 import importlib
 import pathlib
 import re
-import sys
 
 root = pathlib.Path.cwd().resolve()
 kdir = root / "megamoe" / "dcu_megamoe_opt" / "csrc" / "kernels"
@@ -103,22 +111,22 @@ check_mod("megamoe")
 check_mod("megamoe._C")
 w4a8_ext = check_mod("megamoe.dcu_megamoe_opt.w4a8_ext")
 smla_ext = check_mod("megamoe.dcu_megamoe_opt.sparse_mla_s32_ext")
+mqa_ext = check_mod("megamoe.dcu_megamoe_opt.fp4_mqa_int8_ext")
 
 def parse_defs(cu_file):
     txt = (kdir / cu_file).read_text(errors="ignore")
     return re.findall(r"m\.def\(\s*\"([^\"]+)\"", txt)
 
-w4a8_expected = parse_defs("w4a8_route.cu")
-missing_w4a8 = [s for s in w4a8_expected if not hasattr(w4a8_ext, s)]
-if missing_w4a8:
-    raise SystemExit(f"[FAIL] w4a8_ext missing symbols: {missing_w4a8}")
-print(f"  [OK] w4a8_ext exports verified: {len(w4a8_expected)}/{len(w4a8_expected)}")
-
-smla_expected = parse_defs("sparse_mla_s32.cu")
-missing_smla = [s for s in smla_expected if not hasattr(smla_ext, s)]
-if missing_smla:
-    raise SystemExit(f"[FAIL] sparse_mla_s32_ext missing symbols: {missing_smla}")
-print(f"  [OK] sparse_mla_s32_ext exports verified: {len(smla_expected)}/{len(smla_expected)} ({smla_expected})")
+for label, mod, cu in [
+    ("w4a8_ext", w4a8_ext, "w4a8_route.cu"),
+    ("sparse_mla_s32_ext", smla_ext, "sparse_mla_s32.cu"),
+    ("fp4_mqa_int8_ext", mqa_ext, "fp4_mqa_int8_gfx936.cu"),
+]:
+    expected = parse_defs(cu)
+    missing = [s for s in expected if not hasattr(mod, s)]
+    if missing:
+        raise SystemExit(f"[FAIL] {label} missing symbols: {missing}")
+    print(f"  [OK] {label} exports verified: {len(expected)}/{len(expected)}")
 PY
 }
 
@@ -126,6 +134,7 @@ case "$TARGET" in
   all)
     build_w4a8
     build_sparse_mla
+    build_fp4_mqa_int8
     [[ "$DO_CHECK" == "1" ]] && verify_extensions
     ;;
   w4a8)
@@ -134,6 +143,10 @@ case "$TARGET" in
     ;;
   sparse_mla)
     build_sparse_mla
+    [[ "$DO_CHECK" == "1" ]] && verify_extensions
+    ;;
+  fp4_mqa_int8)
+    build_fp4_mqa_int8
     [[ "$DO_CHECK" == "1" ]] && verify_extensions
     ;;
   check)
