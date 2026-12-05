@@ -132,9 +132,9 @@ def _w4a8_mega_moe_masked(
 
     if combine_group_map is not None:
         raise ValueError("Masked W4A8 decode requires combine_group_map=None (set SGLANG_HCU_W4A8_EPLB_RANK_PARTIALS=1)")
-    if p.num_topk != 6 or hidden != 5120 or intermediate != 2304 or local_experts > 64:
+    if not (1 <= p.num_topk <= 8) or hidden != 5120 or intermediate != 2304 or local_experts > 64:
         raise ValueError(
-            f"Masked W4A8 decode expects topk=6, H=5120, I=2304, local_E<=64; "
+            f"Masked W4A8 decode expects 1<=topk<=8, H=5120, I=2304, local_E<=64; "
             f"got topk={p.num_topk}, H={hidden}, I={intermediate}, local_E={local_experts}"
         )
     if activation_clamp is None:
@@ -230,18 +230,45 @@ def _w4a8_mega_moe_masked(
         est_tok = max(tokens, 1) if is_capturing else eff_active_cap
         expected_m = min(m_cap, max(1, (ranks * est_tok * p.num_topk + p.num_experts - 1) // p.num_experts))
 
-    def _parse_cfg(prefix):
+    def _select_masked_cfg(prefix, n_dim, k_dim):
+        # Explicit env override wins; otherwise adaptively select gfx936-tuned MODE
+        # by (N, K, expected_m) so DeepSeek-V4.1 shapes (N4608xK5120, N5120xK2304)
+        # do not fall back to generic deepgemm DEFAULT.json (which picks 1161).
         m_str = os.environ.get(f"MEGAMOE_W4A8_MASKED_MODE_{prefix}", "").strip()
-        if not m_str:
-            return None
-        cfg = {"MODE": int(m_str)}
         pm_str = os.environ.get(f"MEGAMOE_W4A8_MASKED_PM_{prefix}", "").strip()
+        if m_str:
+            cfg = {"MODE": int(m_str)}
+            if pm_str:
+                cfg["PERSISTENT_MULTIPLIER"] = int(pm_str)
+            return cfg
+        auto_mode = None
+        if n_dim == 4608 and k_dim == 5120:
+            if expected_m <= 32:
+                auto_mode = 1322
+            elif expected_m <= 128:
+                auto_mode = 1642
+            else:
+                auto_mode = 1644
+        elif n_dim == 5120 and k_dim == 2304:
+            if expected_m <= 16:
+                auto_mode = 1162
+            elif expected_m <= 32:
+                auto_mode = 1322
+            elif expected_m <= 128:
+                auto_mode = 1642
+            else:
+                auto_mode = 1644
+        if auto_mode is None and not pm_str:
+            return None
+        cfg = {}
+        if auto_mode is not None:
+            cfg["MODE"] = auto_mode
         if pm_str:
             cfg["PERSISTENT_MULTIPLIER"] = int(pm_str)
         return cfg
 
-    cfg1 = _parse_cfg("1")
-    cfg2 = _parse_cfg("2")
+    cfg1 = _select_masked_cfg("1", 2 * intermediate, hidden)
+    cfg2 = _select_masked_cfg("2", hidden, intermediate)
 
     masked_gemm(
         (x_masked, x_sf_masked),

@@ -1218,7 +1218,7 @@ at::Tensor fp8_decode(
     if (split_k <= 0) {
         const int base_ctas = (h_q / 64) * s_q;
         if (extra_cache_ptr == nullptr) {
-            split_k = (base_ctas >= 32) ? 1 : std::min(4, std::max(1, 240 / base_ctas));
+            split_k = (base_ctas >= 48) ? 1 : ((base_ctas >= 32) ? 2 : std::min(4, std::max(1, 240 / base_ctas)));
         } else {
             const int max_sk = std::max(1, (swa_topk + extra_topk + 63) / 64);
             split_k = std::min(std::min(max_sk, 10), std::max(1, 240 / base_ctas));
