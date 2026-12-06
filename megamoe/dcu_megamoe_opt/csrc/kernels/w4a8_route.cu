@@ -296,10 +296,20 @@ __global__ void combine_kernel(uint8_t* sym, RouteLayout p, const int* group_map
     reinterpret_cast<uint4*>(y)[vector] = output.vector;
 }
 
+__global__ void zero_int32_kernel(int* __restrict__ ptr, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ptr[i] = 0;
+}
+
 template<bool RankPartials = false>
 __global__ __launch_bounds__(320) void combine_topk6_kernel(uint8_t* sym, RouteLayout p, const int* group_map,
                                      hip_bfloat16* y, float routed_scaling_factor,
-                                     const uint4* __restrict__ shared_out) {
+                                     const uint4* __restrict__ shared_out,
+                                     int* __restrict__ reset_masked_m = nullptr,
+                                     int reset_len = 0) {
+    if (reset_masked_m && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < reset_len) {
+        reset_masked_m[threadIdx.x] = 0;
+    }
     asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
     const int token = blockIdx.y;
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
@@ -862,7 +872,8 @@ void combine_routes(torch::Tensor sym, const std::optional<torch::Tensor>& group
                     torch::Tensor y, int ranks, int experts, int capacity,
                     int topk, int hidden, int rank, bool compact, bool rank_partials,
                     float routed_scaling_factor = 1.0f,
-                    const std::optional<torch::Tensor>& shared_out = std::nullopt) {
+                    const std::optional<torch::Tensor>& shared_out = std::nullopt,
+                    const std::optional<torch::Tensor>& reset_masked_m = std::nullopt) {
     const c10::cuda::CUDAGuard guard(sym.device());
     const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank);
     check_tensor(y, sym, at::kBFloat16, "y");
@@ -880,12 +891,20 @@ void combine_routes(torch::Tensor sym, const std::optional<torch::Tensor>& group
                     shared_out->size(1) == hidden, "shared_out shape mismatch");
         shared_ptr = reinterpret_cast<const uint4*>(shared_out->data_ptr());
     }
+    int* reset_ptr = nullptr;
+    int reset_len = 0;
+    if (reset_masked_m.has_value()) {
+        check_tensor(*reset_masked_m, sym, at::kInt, "reset_masked_m");
+        reset_ptr = reset_masked_m->data_ptr<int>();
+        reset_len = static_cast<int>(reset_masked_m->numel());
+    }
     const int vectors = y.size(0) * hidden / 8;
     if (rank_partials) {
         TORCH_CHECK(topk >= 1 && topk <= 8 && !group_map.has_value(), "rank partials require 1<=topk<=8 and canonical physical groups");
         TORCH_CHECK(sym.numel() >= combine_token_offset(ranks, experts, capacity, topk, hidden) +
                     int64_t(ranks) * capacity * hidden * 2, "rank partial buffer is too small");
     }
+    bool did_reset = false;
     if (vectors) {
         const int c_threads = ((hidden / 8) % 320 == 0) ? 320 : 256;
         if (rank_partials) {
@@ -902,19 +921,24 @@ void combine_routes(torch::Tensor sym, const std::optional<torch::Tensor>& group
             } else {
                 combine_topk6_kernel<true><<<grid, c_threads, 0, at::cuda::getCurrentHIPStream()>>>(
                     (uint8_t*)sym.data_ptr(), p, nullptr, (hip_bfloat16*)y.data_ptr(),
-                    routed_scaling_factor, shared_ptr);
+                    routed_scaling_factor, shared_ptr, reset_ptr, reset_len);
+                did_reset = (reset_ptr != nullptr);
             }
-        } else if (compact && topk == 6) {
+        } else if (compact && topk >= 1 && topk <= 8) {
             const dim3 grid((hidden / 8 + c_threads - 1) / c_threads, y.size(0));
             combine_topk6_kernel<false><<<grid, c_threads, 0, at::cuda::getCurrentHIPStream()>>>(
                 (uint8_t*)sym.data_ptr(), p, groups, (hip_bfloat16*)y.data_ptr(),
-                routed_scaling_factor, shared_ptr);
+                routed_scaling_factor, shared_ptr, reset_ptr, reset_len);
+            did_reset = (reset_ptr != nullptr);
         } else {
             TORCH_CHECK(routed_scaling_factor == 1.0f && shared_ptr == nullptr,
                         "fused scale/shared_out requires topk6 compact or rank_partials combine");
             combine_kernel<<<(vectors + 255) / 256, 256, 0, at::cuda::getCurrentHIPStream()>>>(
                 (uint8_t*)sym.data_ptr(), p, groups, (hip_bfloat16*)y.data_ptr(), y.size(0));
         }
+    }
+    if (reset_ptr != nullptr && !did_reset && reset_len > 0) {
+        zero_int32_kernel<<<(reset_len + 63) / 64, 64, 0, at::cuda::getCurrentHIPStream()>>>(reset_ptr, reset_len);
     }
     TORCH_CHECK(hipGetLastError() == hipSuccess, "W4A8 combine launch failed");
 }
@@ -2813,7 +2837,7 @@ __global__ __launch_bounds__(WAVES_PER_BLK * 64) void moe_fused_gate_sqrtsoftplu
     bool apply_routed_scaling_factor_on_output) {
     __shared__ int32_t s_hist[384];
     if constexpr (EmitHist) {
-        for (int i = threadIdx.x; i < 384; i += 256) s_hist[i] = 0;
+        for (int i = threadIdx.x; i < 384; i += WAVES_PER_BLK * 64) s_hist[i] = 0;
         __syncthreads();
     }
     const int wave_id = (WAVES_PER_BLK == 1) ? 0 : (threadIdx.x >> 6);
@@ -2946,7 +2970,7 @@ __global__ __launch_bounds__(WAVES_PER_BLK * 64) void moe_fused_gate_sqrtsoftplu
     }
     if constexpr (EmitHist) {
         __syncthreads();
-        for (int i = threadIdx.x; i < 384; i += 256) {
+        for (int i = threadIdx.x; i < 384; i += WAVES_PER_BLK * 64) {
             const int v = s_hist[i];
             if (v) atomicAdd(&out_hist[i], v);
         }
@@ -4265,7 +4289,8 @@ __global__ void routes_masked_kernel(
     int m_cap,
     int* __restrict__ masked_m,
     int* __restrict__ inverse,
-    float* __restrict__ route_weights) {
+    float* __restrict__ route_weights,
+    int64_t* __restrict__ peer_row_ptrs = nullptr) {
     const int task = blockIdx.x * blockDim.x + threadIdx.x;
     const int tasks_per_rank = p.active_cap * p.topk;
     if (task >= p.ranks * tasks_per_rank) return;
@@ -4285,8 +4310,15 @@ __global__ void routes_masked_kernel(
     const int local = int(expert) - p.rank * local_experts;
     const int pos = atomicAdd(masked_m + local, 1);
     if (pos < m_cap) {
-        inverse[task] = local * m_cap + pos;
+        const int row = local * m_cap + pos;
+        inverse[task] = row;
         route_weights[task] = reinterpret_cast<const float*>(peer + p.weights_offset())[slot];
+        if (peer_row_ptrs) {
+            const int token = slot / p.topk;
+            const int topk_slot = slot - token * p.topk;
+            peer_row_ptrs[row] = reinterpret_cast<int64_t>(
+                peer + p.combine_offset() + (int64_t(topk_slot) * p.capacity + token) * p.hidden * 2);
+        }
     } else {
         // Clamp safety: never out-of-bounds write into [local_E, m_cap]
         inverse[task] = -1;
@@ -4429,7 +4461,8 @@ __global__ __launch_bounds__(512) void routes_masked_and_worklist_kernel(
     int* __restrict__ masked_m,
     int* __restrict__ work_offsets,
     int* __restrict__ inverse,
-    float* __restrict__ route_weights) {
+    float* __restrict__ route_weights,
+    int64_t* __restrict__ peer_row_ptrs = nullptr) {
     __shared__ int s_counts[64];
     __shared__ uint8_t* s_peers[8];
     __shared__ int s_peer_ntok[8];
@@ -4462,8 +4495,15 @@ __global__ __launch_bounds__(512) void routes_masked_and_worklist_kernel(
         const int local = int(expert) - rank_lo;
         const int pos = atomicAdd(&s_counts[local], 1);
         if (pos < m_cap) {
-            inverse[task] = local * m_cap + pos;
+            const int row = local * m_cap + pos;
+            inverse[task] = row;
             route_weights[task] = reinterpret_cast<const float*>(peer + p.weights_offset())[slot];
+            if (peer_row_ptrs) {
+                const int token = slot / p.topk;
+                const int topk_slot = slot - token * p.topk;
+                peer_row_ptrs[row] = reinterpret_cast<int64_t>(
+                    peer + p.combine_offset() + (int64_t(topk_slot) * p.capacity + token) * p.hidden * 2);
+            }
         } else {
             inverse[task] = -1;
         }
@@ -4661,7 +4701,9 @@ void gather_routes_masked(
     torch::Tensor x_masked,
     torch::Tensor scales_masked,
     int ranks, int experts, int capacity, int topk, int hidden, int rank,
-    int active_cap = -1) {
+    int active_cap = -1,
+    const std::optional<torch::Tensor>& peer_row_ptrs = std::nullopt,
+    bool skip_memset = false) {
     const c10::cuda::CUDAGuard guard(sym.device());
     const auto p = layout(sym, ranks, experts, capacity, topk, hidden, rank, active_cap);
     const int local_experts = experts / ranks;
@@ -4690,17 +4732,26 @@ void gather_routes_masked(
         const char* e = std::getenv("MEGAMOE_W4A8_FUSED_ROUTE_WORKLIST");
         return e ? std::atoi(e) : 0;
     }();
+    int64_t* peer_ptrs = nullptr;
+    if (peer_row_ptrs.has_value()) {
+        check_tensor(*peer_row_ptrs, sym, at::kLong, "peer_row_ptrs");
+        TORCH_CHECK(peer_row_ptrs->numel() == int64_t(local_experts) * m_cap,
+                    "peer_row_ptrs numel mismatch");
+        peer_ptrs = peer_row_ptrs->data_ptr<int64_t>();
+    }
     if (fused_rw && total_tasks <= 8192 && local_experts <= 64 && ranks <= 8) {
         routes_masked_and_worklist_kernel<<<1, 512, 0, stream>>>(
             (uint8_t*)sym.data_ptr(), p, local_experts, m_cap,
             masked_m.data_ptr<int>(), work_offsets.data_ptr<int>(),
-            inverse.data_ptr<int>(), route_weights.data_ptr<float>());
+            inverse.data_ptr<int>(), route_weights.data_ptr<float>(), peer_ptrs);
     } else {
-        TORCH_CHECK(hipMemsetAsync(masked_m.data_ptr<int>(), 0, int64_t(local_experts) * sizeof(int), stream) == hipSuccess,
-                    "masked_m memset failed");
+        if (!skip_memset) {
+            TORCH_CHECK(hipMemsetAsync(masked_m.data_ptr<int>(), 0, int64_t(local_experts) * sizeof(int), stream) == hipSuccess,
+                        "masked_m memset failed");
+        }
         routes_masked_kernel<<<(total_tasks + 255) / 256, 256, 0, stream>>>(
             (uint8_t*)sym.data_ptr(), p, m_cap,
-            masked_m.data_ptr<int>(), inverse.data_ptr<int>(), route_weights.data_ptr<float>());
+            masked_m.data_ptr<int>(), inverse.data_ptr<int>(), route_weights.data_ptr<float>(), peer_ptrs);
         build_masked_worklist_kernel<<<1, 64, 0, stream>>>(
             masked_m.data_ptr<int>(), work_offsets.data_ptr<int>(), local_experts, m_cap);
     }
@@ -4799,7 +4850,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("topk"), py::arg("hidden"), py::arg("rank"),
           py::arg("compact"), py::arg("rank_partials"),
           py::arg("routed_scaling_factor") = 1.0f,
-          py::arg("shared_out") = std::nullopt);
+          py::arg("shared_out") = std::nullopt,
+          py::arg("reset_masked_m") = std::nullopt);
     m.def("silu_mul_clamp_quant_d2304", &silu_mul_clamp_quant_d2304,
           py::arg("gate_up"), py::arg("limit"), py::arg("valid_rows_tensor"),
           py::arg("act"), py::arg("scale"), py::arg("indices") = std::nullopt);
@@ -4895,7 +4947,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x_masked"), py::arg("scales_masked"),
           py::arg("ranks"), py::arg("experts"), py::arg("capacity"),
           py::arg("topk"), py::arg("hidden"), py::arg("rank"),
-          py::arg("active_cap") = -1);
+          py::arg("active_cap") = -1,
+          py::arg("peer_row_ptrs") = std::nullopt,
+          py::arg("skip_memset") = false);
     m.def("silu_mul_clamp_quant_masked_d2304", &silu_mul_clamp_quant_masked_d2304,
           py::arg("gate_up"), py::arg("limit"), py::arg("work_offsets"),
           py::arg("act_out"), py::arg("scales_out"));

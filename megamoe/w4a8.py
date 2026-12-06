@@ -174,7 +174,7 @@ def _w4a8_mega_moe_masked(
     mcached = getattr(p, "_w4a8_masked_workspace", None)
     if mcached is None or mcached[0] != mkey:
         p._w4a8_masked_workspace = None
-        masked_m = torch.empty((local_experts,), dtype=torch.int32, device=y.device)
+        masked_m = torch.zeros((local_experts,), dtype=torch.int32, device=y.device)
         work_offsets = torch.empty((local_experts + 1,), dtype=torch.int32, device=y.device)
         x_masked = torch.empty((local_experts, m_cap, hidden), dtype=torch.int8, device=y.device)
         x_sf_masked = torch.empty((local_experts, m_cap, 1), dtype=torch.float32, device=y.device)
@@ -207,10 +207,13 @@ def _w4a8_mega_moe_masked(
         else:
             rank_barrier(p, rank_idx=rank, num_ranks=ranks, graph_max_tokens=tokens)
 
+    zero_memset = os.environ.get("MEGAMOE_W4A8_MASKED_ZERO_MEMSET", "0") == "1"
+
     # 1. Single-pass route counting + worklist + 1-wave-per-token gather into [local_E, M_cap, H]
     w4a8_ext.gather_routes_masked(
         p.buffer, masked_m, work_offsets, inverse, route_weights,
         x_masked, x_sf_masked, *args, eff_active_cap,
+        None, zero_memset,
     )
 
     # 2. Masked W4A8 HIPC GEMM 1 (w13): scales must be [local_E, N, 1] (scale / 16, NO x16!)
@@ -327,7 +330,7 @@ def _w4a8_mega_moe_masked(
         if shared_out is None and hook_out is not None:
             shared_out = hook_out
 
-    if tokens:
+    if tokens or zero_memset:
         w4a8_ext.combine_routes(
             p.buffer,
             None,
@@ -337,6 +340,7 @@ def _w4a8_mega_moe_masked(
             True,
             float(routed_scaling_factor),
             shared_out,
+            masked_m if zero_memset else None,
         )
 
 
