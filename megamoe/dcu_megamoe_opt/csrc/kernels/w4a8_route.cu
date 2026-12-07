@@ -1983,6 +1983,10 @@ void ipc_cp_all_gather(torch::Tensor input,
     TORCH_CHECK(output.nbytes() == in_bytes * num_ranks, "ipc_cp_all_gather: output nbytes mismatch");
     const int row_bytes = static_cast<int>(in_bytes / rows_per_rank);
     TORCH_CHECK(row_bytes > 0 && (row_bytes % 4 == 0), "ipc_cp_all_gather: row_bytes must be multiple of 4");
+    TORCH_CHECK(
+        (reinterpret_cast<uintptr_t>(input.data_ptr()) & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(output.data_ptr()) & 3) == 0,
+        "ipc_cp_all_gather: input and output must be 4-byte aligned");
     const int64_t src_row_stride_bytes = in_contig ? static_cast<int64_t>(row_bytes)
                                                    : static_cast<int64_t>(input.stride(0)) * static_cast<int64_t>(input.element_size());
     const int64_t slot_offset = (seq_id & 1) ? slot_bytes : 0;

@@ -581,8 +581,26 @@ bool run_mega_mhc(
     if (T <= 128 && !segmented) {
         s = (T > 64) ? 160 : 80;
     }
-    float* partial_ptr = get_ws_partial(dev, T * s * 24);
-    float* sq_ptr = get_ws_sq(dev, segmented ? (T * 40) : T);
+    hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
+    const bool is_capturing =
+        (hipStreamIsCapturing(stream, &capture_status) == hipSuccess) &&
+        (capture_status != hipStreamCaptureStatusNone);
+    torch::Tensor ws_partial_tmp;
+    torch::Tensor ws_sq_tmp;
+    float* partial_ptr = nullptr;
+    float* sq_ptr = nullptr;
+    const int64_t partial_needed = T * s * 24;
+    const int64_t sq_needed = segmented ? (T * 40) : T;
+    if (is_capturing) {
+        auto opts = torch::TensorOptions().dtype(at::kFloat).device(dev);
+        ws_partial_tmp = torch::empty({partial_needed}, opts);
+        ws_sq_tmp = torch::empty({sq_needed}, opts);
+        partial_ptr = ws_partial_tmp.data_ptr<float>();
+        sq_ptr = ws_sq_tmp.data_ptr<float>();
+    } else {
+        partial_ptr = get_ws_partial(dev, partial_needed);
+        sq_ptr = get_ws_sq(dev, sq_needed);
+    }
     const bool do_quant = (!segmented && q_out_ptr != nullptr && scale_out_ptr != nullptr);
     Args p{x_ptr, res_ptr, w_ptr, pre_ptr, post_ptr, comb_ptr, scales_ptr, bases_ptr,
            fn_ptr, nres_ptr, y_ptr, new_pre_ptr, new_post_ptr, new_comb_ptr,
@@ -633,7 +651,20 @@ void run_mega_mhc_stats(
     float hc_norm_eps, float hc_pre_eps, float hc_post_scale,
     float sinkhorn_eps, int num_sinkhorn_iters) {
     int s = (T <= 64) ? 80 : (T <= 128 ? 40 : (T <= 1024 ? 10 : 5));
-    float* partial_ptr = get_ws_partial(dev, T * s * 25);
+    hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
+    const bool is_capturing =
+        (hipStreamIsCapturing(stream, &capture_status) == hipSuccess) &&
+        (capture_status != hipStreamCaptureStatusNone);
+    torch::Tensor ws_partial_tmp;
+    float* partial_ptr = nullptr;
+    const int64_t partial_needed = T * s * 25;
+    if (is_capturing) {
+        ws_partial_tmp = torch::empty(
+            {partial_needed}, torch::TensorOptions().dtype(at::kFloat).device(dev));
+        partial_ptr = ws_partial_tmp.data_ptr<float>();
+    } else {
+        partial_ptr = get_ws_partial(dev, partial_needed);
+    }
     Args p{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scales_ptr, bases_ptr,
            fn_ptr, const_cast<uint16_t*>(x_ptr), nullptr,
            new_pre_ptr, new_post_ptr, new_comb_ptr,
