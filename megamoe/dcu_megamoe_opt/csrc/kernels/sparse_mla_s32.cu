@@ -131,7 +131,7 @@ sparse_mla_fused_qrope_woa_kernel(
     float* __restrict__ xs_out_ptr,
     int s_q, int m_pad, int s_kv, int topk,
     int stride_q_s, int stride_q_h, int stride_kv_s, int stride_idx_s,
-    int64_t stride_fr, float sm_scale_log2)
+    int64_t stride_fr, int64_t max_pos, float sm_scale_log2)
 {
     __shared__ bf16_t kv_lds[16 * 512];
     const int tidx = threadIdx.x;
@@ -181,7 +181,9 @@ sparse_mla_fused_qrope_woa_kernel(
             __builtin_amdgcn_buffer_load_dwordx4(desc_q, q_row, q_col_base + i * 64, false, false));
     }
 
-    const int64_t pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+    int64_t pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+    if (pos < 0) pos = 0;
+    else if (pos >= max_pos) pos = max_pos - 1;
     {
         const float4* fr = reinterpret_cast<const float4*>(freqs_real_ptr + pos * stride_fr);
         apply_fwd_rope_bf16x8(q_reg[14], __ldg(fr + g * 2), __ldg(fr + g * 2 + 1));
@@ -280,7 +282,7 @@ sparse_mla_fused_qrope_woa_kernel(
     row_sum += __shfl_xor(row_sum, 32, 64);
     row_sum += __shfl_xor(row_sum, 16, 64);
     const bool bad_sum = (row_sum == 0.0f || row_sum != row_sum || m_shift == -INFINITY);
-    const float inv_sum = bad_sum ? 1.0f : (1.0f / row_sum);
+    const float inv_sum = bad_sum ? 0.0f : (1.0f / row_sum);
     const float inv_log2e = 1.0f / LOG2E_F;
     const float lse_val = bad_sum ? INFINITY : (m_shift * inv_log2e + __logf(row_sum));
     float total_scale = inv_sum;
@@ -491,7 +493,7 @@ sparse_mla_bf16_nolse_kernel(
     row_sum += __shfl_xor(row_sum, 32, 64);
     row_sum += __shfl_xor(row_sum, 16, 64);
     const bool bad_sum = (row_sum == 0.0f || row_sum != row_sum || m_shift == -INFINITY);
-    const float inv_sum = bad_sum ? 1.0f : (1.0f / row_sum);
+    const float inv_sum = bad_sum ? 0.0f : (1.0f / row_sum);
     const float inv_log2e = 1.0f / LOG2E_F;
     const float lse_val = bad_sum ? INFINITY : (m_shift * inv_log2e + __logf(row_sum));
     float total_scale = inv_sum;
@@ -559,7 +561,7 @@ std::vector<at::Tensor> fused_qrope_woa(
     TORCH_CHECK(kv.size(-1) == 512 && kv.stride(-1) == 1, "kv last dim must be 512 contiguous");
     TORCH_CHECK(indices.is_cuda() && indices.scalar_type() == at::kInt && (indices.dim() == 2 || (indices.dim() == 3 && indices.size(1) == 1)), "indices must be CUDA int32 [s_q, (1,) topk]");
     TORCH_CHECK(indices.size(0) == q.size(0) && indices.stride(-1) == 1, "indices shape/stride mismatch");
-    TORCH_CHECK(freqs_real.is_cuda() && freqs_real.scalar_type() == at::kFloat && freqs_real.dim() == 2 && freqs_real.size(1) == 64 && freqs_real.stride(1) == 1, "freqs_real must be CUDA float32 [max_pos, 64]");
+    TORCH_CHECK(freqs_real.is_cuda() && freqs_real.scalar_type() == at::kFloat && freqs_real.dim() == 2 && freqs_real.size(0) > 0 && freqs_real.size(1) == 64 && freqs_real.stride(1) == 1, "freqs_real must be CUDA float32 [max_pos > 0, 64]");
     TORCH_CHECK(positions.is_cuda() && positions.dim() == 1 && positions.size(0) == q.size(0) && positions.is_contiguous(), "positions must be CUDA 1D contiguous matching s_q");
     TORCH_CHECK(positions.scalar_type() == at::kLong || positions.scalar_type() == at::kInt, "positions must be int32 or int64");
 
@@ -608,6 +610,7 @@ std::vector<at::Tensor> fused_qrope_woa(
             static_cast<int>(kv.stride(0)),
             static_cast<int>(indices.stride(0)),
             static_cast<int64_t>(freqs_real.stride(0)),
+            static_cast<int64_t>(freqs_real.size(0)),
             sm_scale * LOG2E_F);
     } else {
         sparse_mla_fused_qrope_woa_kernel<int32_t><<<grid, block, 0, stream>>>(
@@ -625,6 +628,7 @@ std::vector<at::Tensor> fused_qrope_woa(
             static_cast<int>(kv.stride(0)),
             static_cast<int>(indices.stride(0)),
             static_cast<int64_t>(freqs_real.stride(0)),
+            static_cast<int64_t>(freqs_real.size(0)),
             sm_scale * LOG2E_F);
     }
     TORCH_CHECK(hipGetLastError() == hipSuccess, "sparse_mla_fused_qrope_woa_kernel launch failed");
@@ -856,7 +860,8 @@ sparse_mla_fp8_decode_kernel(
     const float* __restrict__ freqs_real_ptr = nullptr,
     const PosT* __restrict__ positions_ptr = nullptr,
     int64_t stride_fr = 0,
-    int woa_pitch = 4096)
+    int woa_pitch = 4096,
+    int64_t max_pos = 0)
 {
     __shared__ bf16_t kv_lds[16 * 512];
     __shared__ float fp8_lut[256];
@@ -920,6 +925,10 @@ sparse_mla_fp8_decode_kernel(
     int64_t pos = 0;
     if constexpr (FuseQRoPE || FuseWoaOut) {
         pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+        if (max_pos > 0) {
+            if (pos < 0) pos = 0;
+            else if (pos >= max_pos) pos = max_pos - 1;
+        }
     }
     if constexpr (FuseQRoPE) {
         const float4* fr = reinterpret_cast<const float4*>(freqs_real_ptr + pos * stride_fr);
@@ -1350,7 +1359,7 @@ sparse_mla_splitk_combine_woa_int8_fast_kernel(
     int8_t* __restrict__ q_out_ptr,
     float* __restrict__ xs_out_ptr,
     int s_q, int h_q, int num_splits_arg,
-    int64_t stride_fr, int woa_pitch)
+    int64_t stride_fr, int woa_pitch, int64_t max_pos)
 {
     // 8 waves (512 threads) per CTA: each wave owns 1 of the 8 heads in group `grp`!
     // Each lane owns 8 contiguous BF16 elements (16B = u32x4_t) of D=512 (64 lanes * 8 = 512).
@@ -1433,7 +1442,9 @@ sparse_mla_splitk_combine_woa_int8_fast_kernel(
         }
 
         if (lane >= 56) {
-            const int64_t pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+            int64_t pos = static_cast<int64_t>(__ldg(positions_ptr + s_q_idx));
+            if (pos < 0) pos = 0;
+            else if (pos >= max_pos) pos = max_pos - 1;
             const float4* fr4 = reinterpret_cast<const float4*>(freqs_real_ptr + pos * stride_fr + (lane - 56) * 8);
             const float4 f0 = __ldg(fr4);
             const float4 f1 = __ldg(fr4 + 1);
@@ -1499,7 +1510,7 @@ std::pair<at::Tensor, at::Tensor> fp8_decode_woa_int8(
     TORCH_CHECK(q.size(1) == 64 && q.size(2) == 512 && q.stride(2) == 1, "fp8_decode_woa_int8 requires h_q == 64, d == 512");
     TORCH_CHECK(woa_pitch >= 4096 && (woa_pitch % 8) == 0, "woa_pitch must be >= 4096 and multiple of 8");
     TORCH_CHECK(freqs_real.is_cuda() && freqs_real.scalar_type() == at::kFloat && freqs_real.dim() == 2 &&
-                freqs_real.size(1) == 64 && freqs_real.stride(1) == 1, "freqs_real must be fp32 [max_pos, 64]");
+                freqs_real.size(0) > 0 && freqs_real.size(1) == 64 && freqs_real.stride(1) == 1, "freqs_real must be fp32 [max_pos > 0, 64]");
     TORCH_CHECK(positions.is_cuda() && positions.is_contiguous() && positions.dim() == 1 &&
                 positions.size(0) >= q.size(0) && (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong),
                 "positions must be int32/int64 [s_q]");
@@ -1575,8 +1586,11 @@ std::pair<at::Tensor, at::Tensor> fp8_decode_woa_int8(
             split_k = std::min(std::min(max_sk, 10), std::max(1, 240 / base_ctas));
         }
     }
+    TORCH_CHECK(split_k >= 1 && split_k <= 10,
+                "fp8_decode_woa_int8 requires 1 <= split_k <= 10, got ", split_k);
     hipStream_t stream = at::hip::getCurrentHIPStream().stream();
     const int64_t stride_fr = freqs_real.stride(0);
+    const int64_t max_pos = freqs_real.size(0);
 
     auto launch = [&](auto fnuz_tag, auto split_tag, auto pos_tag) {
         constexpr bool FN = decltype(fnuz_tag)::value;
@@ -1598,7 +1612,7 @@ std::pair<at::Tensor, at::Tensor> fp8_decode_woa_int8(
                 sink_ptr, qstorage.data_ptr(), xs.data_ptr<float>(),
                 s_q, h_q, static_cast<int>(q.stride(0)), static_cast<int>(q.stride(1)),
                 sm_scale * LOG2E_F, 1,
-                freqs_real.data_ptr<float>(), pos_ptr, stride_fr, woa_pitch);
+                freqs_real.data_ptr<float>(), pos_ptr, stride_fr, woa_pitch, max_pos);
         } else {
             const int64_t need_o = static_cast<int64_t>(split_k) * s_q * h_q * 512;
             const int64_t need_lse = static_cast<int64_t>(split_k) * s_q * h_q;
@@ -1622,7 +1636,7 @@ std::pair<at::Tensor, at::Tensor> fp8_decode_woa_int8(
                 nullptr, partial_o.data_ptr(), partial_lse.data_ptr<float>(),
                 s_q, h_q, static_cast<int>(q.stride(0)), static_cast<int>(q.stride(1)),
                 sm_scale * LOG2E_F, split_k,
-                freqs_real.data_ptr<float>(), pos_ptr, stride_fr, woa_pitch);
+                freqs_real.data_ptr<float>(), pos_ptr, stride_fr, woa_pitch, max_pos);
             dim3 cgrid(s_q, 8, 1);
             dim3 cblock(512, 1, 1);
             auto launch_comb = [&](auto sk_tag) {
@@ -1631,7 +1645,7 @@ std::pair<at::Tensor, at::Tensor> fp8_decode_woa_int8(
                     reinterpret_cast<const bf16_t*>(partial_o.data_ptr()), partial_lse.data_ptr<float>(),
                     sink_ptr, freqs_real.data_ptr<float>(), pos_ptr,
                     qstorage.data_ptr<int8_t>(), xs.data_ptr<float>(),
-                    s_q, h_q, split_k, stride_fr, woa_pitch);
+                    s_q, h_q, split_k, stride_fr, woa_pitch, max_pos);
             };
             switch (split_k) {
                 case 2: launch_comb(std::integral_constant<int, 2>{}); break;

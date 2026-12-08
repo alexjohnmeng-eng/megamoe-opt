@@ -1598,7 +1598,7 @@ void woa_rope_quant_int8_d4096_gm(torch::Tensor o_in, torch::Tensor freqs_real,
     if (m_pad == 0) return;
     static const bool use_rn = []() {
         const char* v = std::getenv("MEGAMOE_WOA_RQ_RN");
-        return !(v && v[0] == '0' && v[1] == ' ');
+        return !(v && v[0] == '0' && v[1] == '\0');
     }();
     const int blocks = (m_pad * 8 + 3) / 4;
     const auto stream = at::cuda::getCurrentHIPStream();
